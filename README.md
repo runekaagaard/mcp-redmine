@@ -10,8 +10,9 @@ Let Claude be your Redmine assistant! MCP Redmine connects Claude Desktop to you
 - Manage and track time entries
 - Update issue statuses and fields
 - Access comprehensive Redmine API functionality
+- **MCP Apps UI** in Claude Desktop: interactive issue table, issue detail, and kanban board (with drag-and-drop status changes)
 
-Uses httpx for API requests and integrates with the Redmine OpenAPI specification for comprehensive API coverage.
+Uses httpx for API requests and integrates with the Redmine OpenAPI specification for comprehensive API coverage. MCP Apps use the Python SDK `Apps` extension (`ui://` HTML resources) so hosts that support MCP Apps can render UI beside the conversation.
 
 ![MCP Redmine in action](https://raw.githubusercontent.com/runekaagaard/mcp-redmine/refs/heads/main/screenshot.png)
 
@@ -150,7 +151,7 @@ Only do this over trusted networks or TLS - the header carries a credential.
 | `REDMINE_ALLOWED_DIRECTORIES` | For upload/download | (disabled) | **Required for file operations.** Comma-separated list of directories where upload/download are allowed (e.g., `/tmp,/home/user/uploads`). Upload/download are disabled if not set for security |
 | `REDMINE_DANGEROUSLY_ACCEPT_INVALID_CERTS` | No | (disabled) | Set to `1` to disable SSL certificate verification. Use only for self-signed certs in trusted environments |
 | `REDMINE_CA_BUNDLE` | No | (system CAs) | Path to a custom CA certificate bundle (e.g. `/path/to/ca.crt`) for Redmine instances using a private certificate chain. Prefer this over disabling verification |
-| `REDMINE_READ_ONLY` | No | (disabled) | Set to `1` to only allow GET requests. All writing operations (POST/PUT/DELETE, including uploads) are refused |
+| `REDMINE_READ_ONLY` | No | (disabled) | Set to `1` to only allow GET requests. All writing operations (POST/PUT/DELETE, including uploads and kanban drag-and-drop status changes) are refused |
 
 > **Note**: When running via Docker, the `REDMINE_REQUEST_INSTRUCTIONS` environment variable must point to a **path inside the container**, not a path on the host machine.
 > Therefore, if you want to use a local file, you need to **mount it into the container** at the correct location.
@@ -166,9 +167,69 @@ Only do this over trusted networks or TLS - the header carries a credential.
 4. Click "Show" to view your existing key or "Generate" to create a new one
 5. Copy this key for use in your configuration
 
+## MCP Apps UI (Claude Desktop)
+
+Interactive UIs render inside Claude when a host supports [MCP Apps](https://claude.com/docs/connectors/building/mcp-apps/getting-started). Claude Desktop shows the iframe; text-only clients (Claude Code, many IDE agents) still get useful text/`structuredContent` from the same tools.
+
+| UI | Resource | Tool(s) |
+|----|----------|---------|
+| Issues table | `ui://redmine/issues` | `redmine_issues_view` (click a row → detail) |
+| Issue detail | `ui://redmine/issue` | `redmine_issue_view` |
+| Kanban board | `ui://redmine/kanban` | `redmine_issues_kanban`, `redmine_issue_set_status` (drag between columns) |
+
+HTML lives under `mcp_redmine/ui/` and loads `@modelcontextprotocol/ext-apps` in the sandboxed frame.
+
+**Try in Claude Desktop** (allow the app when prompted):
+
+```
+Use redmine_issues_kanban and show me the open-issues board.
+```
+
+```
+Use redmine_issues_view to list open issues in the UI.
+```
+
+```
+Open issue 123 with redmine_issue_view.
+```
+
+```
+Move issue 123 to In Progress with redmine_issue_set_status.
+```
+
+Kanban drag-and-drop calls `PUT /issues/{id}.json`. It is blocked when `REDMINE_READ_ONLY=1`, and Redmine may reject transitions that the workflow does not allow.
+
 ## API
 
 ### Tools
+
+#### MCP Apps (visual)
+
+- **redmine_issues_view**
+  - List issues in an interactive table UI
+  - Inputs: `project_id`, `status_id` (default `open`), `assigned_to_id`, `limit` (1–100, default 25), `offset`
+  - Returns text summary for the model plus `structuredContent.issues` for the UI
+  - UI: `ui://redmine/issues` — click a row to load detail via `redmine_issue_view`
+
+- **redmine_issue_view**
+  - Show one issue (description, status, notes, attachments) in a detail UI
+  - Inputs: `issue_id`, `include_journals` (default true), `include_attachments` (default true)
+  - Returns text summary plus `structuredContent.issue`
+  - UI: `ui://redmine/issue`
+
+- **redmine_issues_kanban**
+  - Board grouped by Redmine issue statuses
+  - Inputs: `project_id`, `assigned_to_id`, `include_closed` (default false), `limit` (1–100, default 50)
+  - Returns text summary plus `structuredContent.columns`
+  - UI: `ui://redmine/kanban` — drag cards to change status; click for detail
+
+- **redmine_issue_set_status**
+  - Update an issue status (kanban drag-and-drop and explicit moves)
+  - Inputs: `issue_id`, `status_id`, `notes` (optional journal note)
+  - Returns confirmation plus `structuredContent.moved`
+  - Shares UI resource `ui://redmine/kanban`
+
+#### Core API
 
 - **redmine_paths_list**
   - Return a list of available API paths from OpenAPI spec
@@ -252,6 +313,16 @@ Only do this over trusted networks or TLS - the header carries a credential.
 
 ## Examples
 
+### MCP Apps UI
+
+```
+Show me the kanban board of open issues for project "Website".
+```
+
+```
+List open issues in the visual table, then open issue #123.
+```
+
 ### Creating a new issue
 
 ```
@@ -298,13 +369,27 @@ cd mcp-redmine
 uv sync
 ```
 
-Then set this in claude_desktop_config.json:
+Then set this in claude_desktop_config.json (local checkout, needed to try MCP Apps UI before a release):
+
+```json
+{
+  "mcpServers": {
+    "redmine": {
+      "command": "uv",
+      "args": ["run", "--directory", "/path/to/mcp-redmine", "mcp-redmine"],
+      "env": {
+        "REDMINE_URL": "https://your-redmine-instance.example.com",
+        "REDMINE_API_KEY": "your-api-key"
+      }
+    }
+  }
+}
+```
+
+MCP Apps UI files: `mcp_redmine/ui/{issues,issue,kanban}.html`. After HTML or tool changes, fully quit and restart Claude Desktop.
 
 ```
-...
-"command": "uv",
-"args": ["run", "--directory", "/path/to/mcp-redmine", "-m", "mcp_redmine.server"],
-...
+uv run pytest tests/ -q
 ```
 
 ## My Other LLM Projects

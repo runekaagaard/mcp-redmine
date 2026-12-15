@@ -273,3 +273,276 @@ def test_known_arguments_still_work(capture_requests):
                                        "data": {"checklist": {"is_done": 1}}})
     assert not result.is_error
     assert capture_requests[0]["json"] == {"checklist": {"is_done": 1}}
+
+
+# MCP Apps: interactive issues UI
+
+def test_issues_view_tool_advertises_ui_resource():
+    import anyio
+    from mcp.client import Client
+
+    async def go():
+        async with Client(server.mcp) as client:
+            tools = (await client.list_tools()).tools
+            by_name = {t.name: t for t in tools}
+            assert by_name["redmine_issues_view"].meta["ui"]["resourceUri"] == server.ISSUES_UI
+            assert by_name["redmine_issue_view"].meta["ui"]["resourceUri"] == server.ISSUE_UI
+            assert by_name["redmine_issues_kanban"].meta["ui"]["resourceUri"] == server.KANBAN_UI
+            assert by_name["redmine_issue_set_status"].meta["ui"]["resourceUri"] == server.KANBAN_UI
+            resources = (await client.list_resources()).resources
+            uris = {r.uri for r in resources}
+            assert {server.ISSUES_UI, server.ISSUE_UI, server.KANBAN_UI} <= uris
+
+            issues_html = (await client.read_resource(server.ISSUES_UI)).contents[0]
+            assert "text/html;profile=mcp-app" in (issues_html.mime_type or "")
+            assert "redmine_issues_view" in issues_html.text
+            assert "redmine_issue_view" in issues_html.text  # list drills into detail
+
+            issue_html = (await client.read_resource(server.ISSUE_UI)).contents[0]
+            assert "text/html;profile=mcp-app" in (issue_html.mime_type or "")
+            assert "redmine_issue_view" in issue_html.text
+
+            kanban_html = (await client.read_resource(server.KANBAN_UI)).contents[0]
+            assert "text/html;profile=mcp-app" in (kanban_html.mime_type or "")
+            assert "redmine_issues_kanban" in kanban_html.text
+            assert "redmine_issue_view" in kanban_html.text
+            assert "redmine_issue_set_status" in kanban_html.text
+    anyio.run(go)
+
+
+def test_issues_view_returns_structured_content(monkeypatch):
+    def fake_request(path, method="get", **kwargs):
+        assert path == "issues.json"
+        assert kwargs.get("params", {}).get("status_id") == "open"
+        return {
+            "status_code": 200,
+            "error": "",
+            "body": {
+                "total_count": 2,
+                "issues": [
+                    {"id": 10, "subject": "Fix login", "status": {"name": "New"},
+                     "priority": {"name": "High"}, "assigned_to": {"name": "Ada"},
+                     "project": {"name": "App"}, "updated_on": "2026-01-01T00:00:00Z"},
+                    {"id": 11, "subject": "Add chart", "status": {"name": "In Progress"},
+                     "priority": {"name": "Normal"}, "assigned_to": None,
+                     "project": {"name": "App"}, "updated_on": "2026-01-02T00:00:00Z"},
+                ],
+            },
+        }
+
+    monkeypatch.setattr(server, "request", fake_request)
+    result = _call("redmine_issues_view", {"limit": 25})
+    assert not result.is_error
+    assert result.structured_content["total_count"] == 2
+    assert result.structured_content["issues"][0]["id"] == 10
+    assert result.structured_content["issues"][0]["assigned_to"] == "Ada"
+    assert result.structured_content["issues"][1]["assigned_to"] is None
+    assert "#10" in result.content[0].text
+
+
+def test_issues_view_surfaces_api_errors(monkeypatch):
+    def fake_request(path, method="get", **kwargs):
+        return {"status_code": 401, "error": "HTTPStatusError: 401", "body": None}
+
+    monkeypatch.setattr(server, "request", fake_request)
+    result = _call("redmine_issues_view", {})
+    assert result.is_error
+    assert result.structured_content["error"]
+    assert "Failed to list issues" in result.content[0].text
+
+
+def test_issue_view_returns_structured_detail(monkeypatch):
+    def fake_request(path, method="get", **kwargs):
+        assert path == "issues/42.json"
+        assert "journals" in (kwargs.get("params") or {}).get("include", "")
+        return {
+            "status_code": 200,
+            "error": "",
+            "body": {
+                "issue": {
+                    "id": 42,
+                    "subject": "Broken form",
+                    "description": "Steps to reproduce…",
+                    "status": {"name": "New"},
+                    "priority": {"name": "High"},
+                    "tracker": {"name": "Bug"},
+                    "author": {"name": "Ada"},
+                    "assigned_to": {"name": "Grace"},
+                    "project": {"name": "Portal"},
+                    "done_ratio": 10,
+                    "due_date": "2026-02-01",
+                    "journals": [
+                        {"id": 1, "user": {"name": "Ada"}, "notes": "", "created_on": "2026-01-01T00:00:00Z"},
+                        {"id": 2, "user": {"name": "Grace"}, "notes": "Looking into it",
+                         "created_on": "2026-01-02T00:00:00Z"},
+                    ],
+                    "attachments": [
+                        {"id": 9, "filename": "shot.png", "filesize": 1200, "content_type": "image/png"},
+                    ],
+                }
+            },
+        }
+
+    monkeypatch.setattr(server, "request", fake_request)
+    result = _call("redmine_issue_view", {"issue_id": 42})
+    assert not result.is_error
+    issue = result.structured_content["issue"]
+    assert issue["id"] == 42
+    assert issue["subject"] == "Broken form"
+    assert issue["assigned_to"] == "Grace"
+    assert len(issue["journals"]) == 1  # empty notes dropped
+    assert issue["journals"][0]["notes"] == "Looking into it"
+    assert issue["attachments"][0]["filename"] == "shot.png"
+    assert "#42" in result.content[0].text
+    assert "Broken form" in result.content[0].text
+
+
+def test_issue_view_surfaces_api_errors(monkeypatch):
+    def fake_request(path, method="get", **kwargs):
+        return {"status_code": 404, "error": "HTTPStatusError: 404", "body": None}
+
+    monkeypatch.setattr(server, "request", fake_request)
+    result = _call("redmine_issue_view", {"issue_id": 999})
+    assert result.is_error
+    assert result.structured_content["issue"] is None
+    assert "Failed to load issue #999" in result.content[0].text
+
+
+def test_issues_kanban_groups_by_status(monkeypatch):
+    def fake_request(path, method="get", **kwargs):
+        if path == "issue_statuses.json":
+            return {
+                "status_code": 200,
+                "error": "",
+                "body": {
+                    "issue_statuses": [
+                        {"id": 1, "name": "New", "is_closed": False},
+                        {"id": 2, "name": "In Progress", "is_closed": False},
+                        {"id": 3, "name": "Closed", "is_closed": True},
+                    ]
+                },
+            }
+        assert path == "issues.json"
+        assert kwargs.get("params", {}).get("status_id") == "open"
+        return {
+            "status_code": 200,
+            "error": "",
+            "body": {
+                "total_count": 3,
+                "issues": [
+                    {"id": 1, "subject": "A", "status": {"id": 1, "name": "New"},
+                     "priority": {"name": "High"}, "assigned_to": {"name": "Ada"},
+                     "project": {"name": "App"}, "updated_on": "2026-01-01T00:00:00Z"},
+                    {"id": 2, "subject": "B", "status": {"id": 2, "name": "In Progress"},
+                     "priority": {"name": "Normal"}, "assigned_to": None,
+                     "project": {"name": "App"}, "updated_on": "2026-01-02T00:00:00Z"},
+                    {"id": 3, "subject": "C", "status": {"id": 1, "name": "New"},
+                     "priority": {"name": "Low"}, "assigned_to": None,
+                     "project": {"name": "App"}, "updated_on": "2026-01-03T00:00:00Z"},
+                ],
+            },
+        }
+
+    monkeypatch.setattr(server, "request", fake_request)
+    result = _call("redmine_issues_kanban", {"limit": 50})
+    assert not result.is_error
+    columns = result.structured_content["columns"]
+    assert [c["name"] for c in columns] == ["New", "In Progress"]  # closed omitted
+    assert [i["id"] for i in columns[0]["issues"]] == [1, 3]
+    assert [i["id"] for i in columns[1]["issues"]] == [2]
+    assert "Kanban:" in result.content[0].text
+
+
+def test_issues_kanban_can_include_closed(monkeypatch):
+    def fake_request(path, method="get", **kwargs):
+        if path == "issue_statuses.json":
+            return {
+                "status_code": 200,
+                "error": "",
+                "body": {"issue_statuses": [
+                    {"id": 1, "name": "New", "is_closed": False},
+                    {"id": 5, "name": "Done", "is_closed": True},
+                ]},
+            }
+        assert kwargs.get("params", {}).get("status_id") == "*"
+        return {
+            "status_code": 200,
+            "error": "",
+            "body": {
+                "total_count": 1,
+                "issues": [
+                    {"id": 9, "subject": "Done task", "status": {"id": 5, "name": "Done"},
+                     "priority": {"name": "Normal"}, "assigned_to": None,
+                     "project": {"name": "App"}, "updated_on": "2026-01-01T00:00:00Z"},
+                ],
+            },
+        }
+
+    monkeypatch.setattr(server, "request", fake_request)
+    result = _call("redmine_issues_kanban", {"include_closed": True})
+    assert not result.is_error
+    names = [c["name"] for c in result.structured_content["columns"]]
+    assert "New" in names and "Done" in names
+    done = next(c for c in result.structured_content["columns"] if c["name"] == "Done")
+    assert done["issues"][0]["id"] == 9
+
+
+def test_issues_kanban_surfaces_status_errors(monkeypatch):
+    def fake_request(path, method="get", **kwargs):
+        return {"status_code": 500, "error": "boom", "body": None}
+
+    monkeypatch.setattr(server, "request", fake_request)
+    result = _call("redmine_issues_kanban", {})
+    assert result.is_error
+    assert "Failed to load issue statuses" in result.content[0].text
+
+
+def test_issue_set_status_puts_update(monkeypatch):
+    calls = []
+
+    def fake_request(path, method="get", **kwargs):
+        calls.append({"path": path, "method": method, **kwargs})
+        if path == "issue_statuses.json":
+            return {
+                "status_code": 200,
+                "error": "",
+                "body": {"issue_statuses": [
+                    {"id": 1, "name": "New"},
+                    {"id": 2, "name": "In Progress"},
+                ]},
+            }
+        assert path == "issues/42.json"
+        assert method == "put"
+        assert kwargs.get("data") == {"issue": {"status_id": 2, "notes": "shipping it"}}
+        return {"status_code": 204, "error": "", "body": None}
+
+    monkeypatch.setattr(server, "request", fake_request)
+    result = _call("redmine_issue_set_status", {
+        "issue_id": 42, "status_id": 2, "notes": "shipping it",
+    })
+    assert not result.is_error
+    assert result.structured_content["moved"]["issue_id"] == 42
+    assert result.structured_content["moved"]["status_id"] == 2
+    assert result.structured_content["moved"]["status_name"] == "In Progress"
+    assert "In Progress" in result.content[0].text
+    assert any(c["method"] == "put" for c in calls)
+
+
+def test_issue_set_status_surfaces_errors(monkeypatch):
+    def fake_request(path, method="get", **kwargs):
+        if path == "issue_statuses.json":
+            return {"status_code": 200, "error": "", "body": {"issue_statuses": []}}
+        return {"status_code": 422, "error": "HTTPStatusError: 422", "body": {"errors": ["Invalid"]}}
+
+    monkeypatch.setattr(server, "request", fake_request)
+    result = _call("redmine_issue_set_status", {"issue_id": 1, "status_id": 9})
+    assert result.is_error
+    assert result.structured_content["moved"] is None
+    assert "Failed to update issue #1" in result.content[0].text
+
+
+def test_issue_set_status_respects_read_only(monkeypatch):
+    monkeypatch.setattr(server, "REDMINE_READ_ONLY", True)
+    result = _call("redmine_issue_set_status", {"issue_id": 1, "status_id": 2})
+    assert result.is_error
+    assert "REDMINE_READ_ONLY" in result.content[0].text

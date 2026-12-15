@@ -2,8 +2,10 @@ import os, yaml, pathlib, json, uuid
 from urllib.parse import urljoin
 
 import httpx
+from mcp.server.apps import Apps, ResourceCsp, client_supports_apps
 from mcp.server.mcpserver import MCPServer, Image, Context
 from mcp.server.mcpserver.utilities.logging import get_logger
+from mcp.types import CallToolResult, TextContent
 
 ### Constants ###
 
@@ -193,8 +195,489 @@ def validate_path(file_path: str, must_exist: bool = True) -> tuple[str | None, 
     return None, path
 
 
+# MCP Apps (interactive UI in Claude Desktop / Claude.ai)
+ISSUES_UI = "ui://redmine/issues"
+ISSUE_UI = "ui://redmine/issue"
+KANBAN_UI = "ui://redmine/kanban"
+_UI_CSP = ResourceCsp(resource_domains=["https://unpkg.com"])
+ISSUES_HTML = (current_dir / "ui" / "issues.html").read_text(encoding="utf-8")
+ISSUE_HTML = (current_dir / "ui" / "issue.html").read_text(encoding="utf-8")
+KANBAN_HTML = (current_dir / "ui" / "kanban.html").read_text(encoding="utf-8")
+
+apps = Apps()
+apps.add_html_resource(
+    ISSUES_UI,
+    ISSUES_HTML,
+    title="Redmine issues",
+    description="Interactive table for redmine_issues_view",
+    csp=_UI_CSP,
+)
+apps.add_html_resource(
+    ISSUE_UI,
+    ISSUE_HTML,
+    title="Redmine issue",
+    description="Interactive detail view for redmine_issue_view",
+    csp=_UI_CSP,
+)
+apps.add_html_resource(
+    KANBAN_UI,
+    KANBAN_HTML,
+    title="Redmine kanban",
+    description="Interactive kanban board for redmine_issues_kanban",
+    csp=_UI_CSP,
+)
+
+
+def _issue_name(obj):
+    return (obj or {}).get("name")
+
+
+def _compact_issue_detail(issue: dict) -> dict:
+    """Shape a Redmine issue for MCP App structuredContent (UI + model summary)."""
+    journals = []
+    for journal in issue.get("journals") or []:
+        notes = (journal.get("notes") or "").strip()
+        if not notes:
+            continue
+        journals.append({
+            "id": journal.get("id"),
+            "user": _issue_name(journal.get("user")),
+            "notes": notes,
+            "created_on": journal.get("created_on"),
+        })
+    # Keep the UI readable; newest notes last in Redmine, show the tail.
+    if len(journals) > 20:
+        journals = journals[-20:]
+
+    attachments = []
+    for attachment in issue.get("attachments") or []:
+        attachments.append({
+            "id": attachment.get("id"),
+            "filename": attachment.get("filename"),
+            "filesize": attachment.get("filesize"),
+            "content_type": attachment.get("content_type"),
+        })
+
+    return {
+        "id": issue.get("id"),
+        "subject": issue.get("subject"),
+        "description": issue.get("description") or "",
+        "status": _issue_name(issue.get("status")),
+        "priority": _issue_name(issue.get("priority")),
+        "tracker": _issue_name(issue.get("tracker")),
+        "author": _issue_name(issue.get("author")),
+        "assigned_to": _issue_name(issue.get("assigned_to")),
+        "project": _issue_name(issue.get("project")),
+        "done_ratio": issue.get("done_ratio"),
+        "start_date": issue.get("start_date"),
+        "due_date": issue.get("due_date"),
+        "created_on": issue.get("created_on"),
+        "updated_on": issue.get("updated_on"),
+        "journals": journals,
+        "attachments": attachments,
+    }
+
+
+@apps.tool(
+    resource_uri=ISSUES_UI,
+    name="redmine_issues_view",
+    title="Redmine issues view",
+    description="""
+List Redmine issues and render them in an interactive UI table.
+
+Use this when the user wants to browse or review issues visually as a table. Prefer
+this over raw redmine_request for open-issue lists. For a board by status, use
+redmine_issues_kanban. For a single issue's full detail UI, use redmine_issue_view.
+For arbitrary API calls, still use redmine_request.
+
+Args:
+    project_id: Optional project id or identifier (e.g. '42' or 'my-project')
+    status_id: Status filter: 'open', 'closed', '*' (all), or a numeric status id (default: open)
+    assigned_to_id: Optional assignee filter: user id, 'me', or '*' 
+    limit: Max issues to return (1-100, default 25)
+    offset: Pagination offset (default 0)
+
+Returns:
+    Text summary for the model, plus structured issue rows for the UI
+""".strip(),
+)
+def redmine_issues_view(
+    project_id: str | None = None,
+    status_id: str = "open",
+    assigned_to_id: str | None = None,
+    limit: int = 25,
+    offset: int = 0,
+    ctx: Context = None,
+) -> CallToolResult:
+    limit = max(1, min(int(limit), 100))
+    offset = max(0, int(offset))
+    params: dict = {
+        "limit": limit,
+        "offset": offset,
+        "status_id": status_id or "open",
+        "sort": "updated_on:desc",
+    }
+    if project_id:
+        params["project_id"] = project_id
+    if assigned_to_id:
+        params["assigned_to_id"] = assigned_to_id
+
+    result = request("issues.json", method="get", params=params, ctx=ctx)
+    if result.get("error") or result.get("status_code") != 200:
+        error = result.get("error") or f"HTTP {result.get('status_code')}"
+        return CallToolResult(
+            content=[TextContent(type="text", text=f"Failed to list issues: {error}")],
+            structured_content={"issues": [], "error": error},
+            is_error=True,
+        )
+
+    body = result.get("body") or {}
+    raw_issues = body.get("issues") or []
+    total_count = body.get("total_count")
+    compact = []
+    for issue in raw_issues:
+        assigned = issue.get("assigned_to") or {}
+        compact.append({
+            "id": issue.get("id"),
+            "subject": issue.get("subject"),
+            "status": (issue.get("status") or {}).get("name"),
+            "priority": (issue.get("priority") or {}).get("name"),
+            "assigned_to": assigned.get("name"),
+            "project": (issue.get("project") or {}).get("name"),
+            "updated_on": issue.get("updated_on"),
+        })
+
+    summary_lines = [
+        f"{len(compact)} issue(s)"
+        + (f" of {total_count}" if total_count is not None else "")
+        + (f" in project {project_id}" if project_id else "")
+        + f" (status_id={params['status_id']}).",
+    ]
+    for row in compact[:15]:
+        summary_lines.append(
+            f"#{row['id']} [{row.get('status') or '?'}] {row.get('subject') or ''}"
+        )
+    if len(compact) > 15:
+        summary_lines.append(f"… and {len(compact) - 15} more")
+
+    text = "\n".join(summary_lines)
+    # Issue subjects/descriptions are user-controlled; keep model-facing text tagged.
+    if not client_supports_apps(ctx):
+        text = wrap_insecure_content(text)
+
+    return CallToolResult(
+        content=[TextContent(type="text", text=text)],
+        structured_content={
+            "issues": compact,
+            "total_count": total_count,
+            "limit": limit,
+            "offset": offset,
+            "filters": {
+                "project_id": project_id,
+                "status_id": params["status_id"],
+                "assigned_to_id": assigned_to_id,
+            },
+        },
+    )
+
+
+@apps.tool(
+    resource_uri=ISSUE_UI,
+    name="redmine_issue_view",
+    title="Redmine issue view",
+    description="""
+Show a single Redmine issue in an interactive detail UI (status, description, notes, attachments).
+
+Use this when the user asks about one issue by id, or after picking an issue from
+redmine_issues_view / redmine_issues_kanban. Prefer this over raw redmine_request
+for reading issue detail.
+
+Args:
+    issue_id: Redmine issue id
+    include_journals: Include journal notes (default true)
+    include_attachments: Include attachment metadata (default true)
+
+Returns:
+    Text summary for the model, plus structured issue detail for the UI
+""".strip(),
+)
+def redmine_issue_view(
+    issue_id: int,
+    include_journals: bool = True,
+    include_attachments: bool = True,
+    ctx: Context = None,
+) -> CallToolResult:
+    includes = []
+    if include_journals:
+        includes.append("journals")
+    if include_attachments:
+        includes.append("attachments")
+    params = {"include": ",".join(includes)} if includes else None
+
+    result = request(f"issues/{int(issue_id)}.json", method="get", params=params, ctx=ctx)
+    if result.get("error") or result.get("status_code") != 200:
+        error = result.get("error") or f"HTTP {result.get('status_code')}"
+        return CallToolResult(
+            content=[TextContent(type="text", text=f"Failed to load issue #{issue_id}: {error}")],
+            structured_content={"issue": None, "error": error},
+            is_error=True,
+        )
+
+    issue = (result.get("body") or {}).get("issue") or {}
+    if not issue:
+        error = f"Issue #{issue_id} not found in response"
+        return CallToolResult(
+            content=[TextContent(type="text", text=error)],
+            structured_content={"issue": None, "error": error},
+            is_error=True,
+        )
+
+    compact = _compact_issue_detail(issue)
+    notes_count = len(compact.get("journals") or [])
+    attachments_count = len(compact.get("attachments") or [])
+    summary = (
+        f"#{compact.get('id')} [{compact.get('status') or '?'}] {compact.get('subject') or ''}\n"
+        f"project={compact.get('project') or '?'} priority={compact.get('priority') or '?'} "
+        f"assignee={compact.get('assigned_to') or '—'} "
+        f"notes={notes_count} attachments={attachments_count}"
+    )
+    description = (compact.get("description") or "").strip()
+    if description:
+        summary += "\n\n" + (description[:1500] + ("…" if len(description) > 1500 else ""))
+
+    text = summary
+    if not client_supports_apps(ctx):
+        text = wrap_insecure_content(text)
+
+    return CallToolResult(
+        content=[TextContent(type="text", text=text)],
+        structured_content={"issue": compact},
+    )
+
+
+@apps.tool(
+    resource_uri=KANBAN_UI,
+    name="redmine_issues_kanban",
+    title="Redmine issues kanban",
+    description="""
+Show Redmine issues as a kanban board grouped by status.
+
+Use this when the user wants a board / columns-by-status view. Prefer this over
+redmine_issues_view for workflow overview. Click-through detail uses redmine_issue_view.
+Drag-and-drop between columns uses redmine_issue_set_status.
+
+Args:
+    project_id: Optional project id or identifier
+    assigned_to_id: Optional assignee filter: user id, 'me', or '*'
+    include_closed: Include closed statuses/issues (default false = open only)
+    limit: Max issues to fetch (1-100, default 50)
+
+Returns:
+    Text summary for the model, plus structured columns for the UI
+""".strip(),
+)
+def redmine_issues_kanban(
+    project_id: str | None = None,
+    assigned_to_id: str | None = None,
+    include_closed: bool = False,
+    limit: int = 50,
+    ctx: Context = None,
+) -> CallToolResult:
+    limit = max(1, min(int(limit), 100))
+
+    statuses_result = request("issue_statuses.json", method="get", ctx=ctx)
+    if statuses_result.get("error") or statuses_result.get("status_code") != 200:
+        error = statuses_result.get("error") or f"HTTP {statuses_result.get('status_code')}"
+        return CallToolResult(
+            content=[TextContent(type="text", text=f"Failed to load issue statuses: {error}")],
+            structured_content={"columns": [], "error": error},
+            is_error=True,
+        )
+
+    all_statuses = (statuses_result.get("body") or {}).get("issue_statuses") or []
+    if include_closed:
+        column_statuses = list(all_statuses)
+    else:
+        column_statuses = [s for s in all_statuses if not s.get("is_closed")]
+
+    params: dict = {
+        "limit": limit,
+        "offset": 0,
+        "status_id": "*" if include_closed else "open",
+        "sort": "priority:desc,updated_on:desc",
+    }
+    if project_id:
+        params["project_id"] = project_id
+    if assigned_to_id:
+        params["assigned_to_id"] = assigned_to_id
+
+    issues_result = request("issues.json", method="get", params=params, ctx=ctx)
+    if issues_result.get("error") or issues_result.get("status_code") != 200:
+        error = issues_result.get("error") or f"HTTP {issues_result.get('status_code')}"
+        return CallToolResult(
+            content=[TextContent(type="text", text=f"Failed to list issues for kanban: {error}")],
+            structured_content={"columns": [], "error": error},
+            is_error=True,
+        )
+
+    body = issues_result.get("body") or {}
+    raw_issues = body.get("issues") or []
+    total_count = body.get("total_count")
+
+    def card(issue: dict) -> dict:
+        status = issue.get("status") or {}
+        return {
+            "id": issue.get("id"),
+            "subject": issue.get("subject"),
+            "status": status.get("name"),
+            "status_id": status.get("id"),
+            "priority": _issue_name(issue.get("priority")),
+            "assigned_to": _issue_name(issue.get("assigned_to")),
+            "project": _issue_name(issue.get("project")),
+            "updated_on": issue.get("updated_on"),
+        }
+
+    cards = [card(i) for i in raw_issues]
+    by_status_id: dict = {}
+    for c in cards:
+        sid = c.get("status_id")
+        by_status_id.setdefault(sid, []).append(c)
+
+    columns = []
+    seen_ids = set()
+    for status in column_statuses:
+        sid = status.get("id")
+        seen_ids.add(sid)
+        columns.append({
+            "id": sid,
+            "name": status.get("name") or f"Status {sid}",
+            "is_closed": bool(status.get("is_closed")),
+            "issues": by_status_id.get(sid, []),
+        })
+
+    # Issues whose status was filtered out of columns (e.g. closed while include_closed=false
+    # should not happen with status_id=open, but unknown statuses still need a home).
+    for sid, group in by_status_id.items():
+        if sid in seen_ids:
+            continue
+        columns.append({
+            "id": sid,
+            "name": group[0].get("status") or f"Status {sid}",
+            "is_closed": None,
+            "issues": group,
+        })
+
+    # Drop empty closed columns when showing everything; keep empty open columns
+    # so the board shape stays stable for open workflows.
+    if include_closed:
+        columns = [c for c in columns if c["issues"] or not c.get("is_closed")]
+
+    summary_parts = [
+        f"Kanban: {len(cards)} issue(s)"
+        + (f" of {total_count}" if total_count is not None else "")
+        + (f" in project {project_id}" if project_id else "")
+        + ("" if include_closed else " (open only)")
+        + f", {len(columns)} column(s)."
+    ]
+    for col in columns:
+        if not col["issues"]:
+            continue
+        summary_parts.append(f"- {col['name']}: {len(col['issues'])}")
+        for issue in col["issues"][:5]:
+            summary_parts.append(f"  #{issue['id']} {issue.get('subject') or ''}")
+        if len(col["issues"]) > 5:
+            summary_parts.append(f"  … and {len(col['issues']) - 5} more")
+
+    text = "\n".join(summary_parts)
+    if not client_supports_apps(ctx):
+        text = wrap_insecure_content(text)
+
+    return CallToolResult(
+        content=[TextContent(type="text", text=text)],
+        structured_content={
+            "columns": columns,
+            "total_count": total_count,
+            "limit": limit,
+            "filters": {
+                "project_id": project_id,
+                "assigned_to_id": assigned_to_id,
+                "include_closed": include_closed,
+            },
+        },
+    )
+
+
+@apps.tool(
+    resource_uri=KANBAN_UI,
+    name="redmine_issue_set_status",
+    title="Set Redmine issue status",
+    description="""
+Update an issue's status (used by kanban drag-and-drop, and when the user asks to
+move an issue to another status).
+
+Args:
+    issue_id: Redmine issue id
+    status_id: Target issue status id
+    notes: Optional journal note to add with the status change
+
+Returns:
+    Confirmation text plus structured move result for the UI
+""".strip(),
+)
+def redmine_issue_set_status(
+    issue_id: int,
+    status_id: int,
+    notes: str | None = None,
+    ctx: Context = None,
+) -> CallToolResult:
+    issue_id = int(issue_id)
+    status_id = int(status_id)
+    payload = {"issue": {"status_id": status_id}}
+    if notes:
+        payload["issue"]["notes"] = notes
+
+    # Resolve status name for a clearer confirmation (best-effort).
+    status_name = None
+    statuses_result = request("issue_statuses.json", method="get", ctx=ctx)
+    if statuses_result.get("status_code") == 200 and not statuses_result.get("error"):
+        for status in (statuses_result.get("body") or {}).get("issue_statuses") or []:
+            if status.get("id") == status_id:
+                status_name = status.get("name")
+                break
+
+    result = request(f"issues/{issue_id}.json", method="put", data=payload, ctx=ctx)
+    # Redmine often returns 204 No Content on successful updates.
+    ok_codes = {200, 204}
+    if result.get("error") or result.get("status_code") not in ok_codes:
+        error = result.get("error") or f"HTTP {result.get('status_code')}"
+        return CallToolResult(
+            content=[TextContent(type="text", text=f"Failed to update issue #{issue_id}: {error}")],
+            structured_content={
+                "moved": None,
+                "error": error,
+                "issue_id": issue_id,
+                "status_id": status_id,
+            },
+            is_error=True,
+        )
+
+    label = status_name or str(status_id)
+    text = f"Moved issue #{issue_id} to status {label} (id={status_id})."
+    return CallToolResult(
+        content=[TextContent(type="text", text=text)],
+        structured_content={
+            "moved": {
+                "issue_id": issue_id,
+                "status_id": status_id,
+                "status_name": status_name,
+                "notes": notes,
+            }
+        },
+    )
+
+
 # Tools
-mcp = MCPServer("Redmine MCP server", version=VERSION)
+mcp = MCPServer("Redmine MCP server", version=VERSION, extensions=[apps])
 get_logger(__name__).info(f"Starting MCP Redmine version {VERSION}")
 
 @mcp.tool(description="""

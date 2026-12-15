@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="color-scheme" content="light dark">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Redmine issue</title>
+  <style>
+    :root {
+      --fg: #1a1a1a;
+      --muted: #666;
+      --border: #ddd;
+      --bg: #fff;
+      --accent: #628db6;
+      --chip: #eef3f8;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --fg: #eee;
+        --muted: #aaa;
+        --border: #444;
+        --bg: #1c1c1c;
+        --accent: #7aa2c8;
+        --chip: #2a3340;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      font: 13px/1.45 system-ui, -apple-system, sans-serif;
+      margin: 0;
+      padding: 12px;
+      color: var(--fg);
+      background: var(--bg);
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    h1 { font-size: 15px; font-weight: 600; margin: 0; }
+    .id { color: var(--accent); font-weight: 600; margin-right: 6px; }
+    button {
+      font: inherit;
+      padding: 6px 10px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: transparent;
+      color: var(--fg);
+      cursor: pointer;
+    }
+    button:hover:not(:disabled) { border-color: var(--accent); }
+    button:disabled { opacity: 0.5; cursor: default; }
+    .meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin: 0 0 12px;
+    }
+    .chip {
+      background: var(--chip);
+      border-radius: 999px;
+      padding: 3px 9px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .chip strong { color: var(--fg); font-weight: 500; }
+    .section { margin: 14px 0; }
+    .section h2 {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      color: var(--muted);
+      margin: 0 0 6px;
+      font-weight: 500;
+    }
+    .description, .note {
+      white-space: pre-wrap;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      background: transparent;
+    }
+    .note { margin-bottom: 8px; }
+    .note-head { color: var(--muted); font-size: 12px; margin-bottom: 4px; }
+    .empty, .error { padding: 16px 4px; color: var(--muted); }
+    .error { color: #c0392b; }
+    ul.files { margin: 0; padding-left: 18px; }
+    ul.files li { margin: 4px 0; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1 id="title">Redmine issue</h1>
+    <button id="refresh" disabled>Refresh</button>
+  </header>
+  <div id="root"><div class="empty">Waiting for results…</div></div>
+  <script type="module">
+    import { App } from "https://unpkg.com/@modelcontextprotocol/ext-apps@1.7.5/dist/src/app-with-deps.js";
+
+    const $ = (id) => document.getElementById(id);
+    const app = new App({ name: "Redmine Issue", version: "1.0.0" });
+    let lastArgs = {};
+
+    const el = (tag, props = {}, children = []) => {
+      const node = document.createElement(tag);
+      for (const [k, v] of Object.entries(props)) {
+        if (k === "text") node.textContent = v;
+        else if (k === "className") node.className = v;
+        else node.setAttribute(k, v);
+      }
+      for (const child of children) node.append(child);
+      return node;
+    };
+
+    const chip = (label, value) => {
+      if (value == null || value === "") return null;
+      const node = el("span", { className: "chip" });
+      node.append(el("strong", { text: label + ": " }), document.createTextNode(String(value)));
+      return node;
+    };
+
+    const renderIssue = (issue) => {
+      $("title").replaceChildren(
+        el("span", { className: "id", text: `#${issue.id}` }),
+        document.createTextNode(issue.subject || "(no subject)"),
+      );
+
+      const root = $("root");
+      root.replaceChildren();
+
+      const meta = el("div", { className: "meta" }, [
+        chip("Status", issue.status),
+        chip("Priority", issue.priority),
+        chip("Tracker", issue.tracker),
+        chip("Assignee", issue.assigned_to || "—"),
+        chip("Author", issue.author),
+        chip("Project", issue.project),
+        chip("Done", issue.done_ratio != null ? `${issue.done_ratio}%` : null),
+        chip("Due", issue.due_date),
+      ].filter(Boolean));
+      root.append(meta);
+
+      const desc = el("div", { className: "section" }, [
+        el("h2", { text: "Description" }),
+        el("div", { className: "description", text: issue.description || "No description." }),
+      ]);
+      root.append(desc);
+
+      const attachments = issue.attachments || [];
+      if (attachments.length) {
+        const list = el("ul", { className: "files" });
+        for (const a of attachments) {
+          const size = a.filesize != null ? ` (${a.filesize} bytes)` : "";
+          list.append(el("li", { text: `${a.filename || a.id}${size}` }));
+        }
+        root.append(el("div", { className: "section" }, [
+          el("h2", { text: "Attachments" }),
+          list,
+        ]));
+      }
+
+      const journals = (issue.journals || []).filter((j) => j.notes);
+      if (journals.length) {
+        const notes = el("div", { className: "section" }, [el("h2", { text: "Notes" })]);
+        for (const j of journals) {
+          notes.append(el("div", { className: "note" }, [
+            el("div", { className: "note-head", text: `${j.user || "Unknown"} · ${j.created_on || ""}` }),
+            el("div", { text: j.notes }),
+          ]));
+        }
+        root.append(notes);
+      }
+    };
+
+    const render = ({ structuredContent: sc, content, isError }) => {
+      $("refresh").disabled = false;
+      if (isError || sc?.error) {
+        $("title").textContent = "Redmine issue";
+        $("root").replaceChildren(el("div", {
+          className: "error",
+          text: sc?.error || content?.[0]?.text || "Request failed",
+        }));
+        return;
+      }
+      if (!sc?.issue) {
+        $("root").replaceChildren(el("div", {
+          className: "empty",
+          text: content?.[0]?.text || "No issue data",
+        }));
+        return;
+      }
+      lastArgs = { issue_id: sc.issue.id, ...(lastArgs || {}) };
+      renderIssue(sc.issue);
+    };
+
+    app.ontoolinput = ({ arguments: args }) => {
+      if (args) lastArgs = { ...lastArgs, ...args };
+    };
+    app.ontoolresult = render;
+
+    $("refresh").onclick = async () => {
+      if (!lastArgs.issue_id) return;
+      $("refresh").disabled = true;
+      try {
+        render(await app.callServerTool({ name: "redmine_issue_view", arguments: lastArgs }));
+      } catch (e) {
+        render({ isError: true, structuredContent: { error: String(e) } });
+      }
+    };
+
+    await app.connect();
+  </script>
+</body>
+</html>
